@@ -13,5 +13,6 @@ for opt in $(grep -E '^CONFIG_[A-Z0-9_]+=y$' "$fragment"); do
 		missing=1
 	fi
 done
+grep '^CONFIG_PAHOLE_VERSION=' "$config" || echo "CONFIG_PAHOLE_VERSION not set (pahole not found when configuring)"
 [ "$missing" -eq 0 ] && echo "kernel config: all options from $(basename "$fragment") are set"
 exit "$missing"

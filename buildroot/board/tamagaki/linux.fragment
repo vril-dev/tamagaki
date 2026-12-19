@@ -6,7 +6,9 @@ CONFIG_BPF_SYSCALL=y
 CONFIG_BPF_JIT=y
 CONFIG_BPF_JIT_ALWAYS_ON=y
 
-# BTF for CO-RE (needs pahole on the build host)
+# BTF for CO-RE (needs pahole on the build host). The debug-info choice
+# is only offered with DEBUG_KERNEL.
+CONFIG_DEBUG_KERNEL=y
 CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
 # CONFIG_DEBUG_INFO_REDUCED is not set
 # CONFIG_DEBUG_INFO_SPLIT is not set
