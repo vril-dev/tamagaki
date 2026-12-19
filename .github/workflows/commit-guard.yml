@@ -1,0 +1,87 @@
+name: commit-guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  commit-guard:
+    name: commit-guard
+    # Dependabot pull requests are exempt.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: pr
+          persist-credentials: false
+
+      - name: Check out the base branch (trusted copy of the checks)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          path: base
+          persist-credentials: false
+
+      - name: Choose the check scripts
+        id: scripts
+        run: |
+          if [ -f base/scripts/guard/check.sh ] && [ -f base/scripts/guard/ci-check.sh ]; then
+            echo "dir=$GITHUB_WORKSPACE/base/scripts/guard" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The base branch has no check scripts yet; using the ones in this pull request."
+            echo "dir=$GITHUB_WORKSPACE/pr/scripts/guard" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check identity, messages, PR text and denied terms
+        env:
+          ALLOWED_AUTHOR_NAME: ${{ vars.ALLOWED_AUTHOR_NAME }}
+          ALLOWED_AUTHOR_EMAIL: ${{ vars.ALLOWED_AUTHOR_EMAIL }}
+          DENYLIST: ${{ secrets.DENYLIST }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          SCRIPTS: ${{ steps.scripts.outputs.dir }}
+        run: sh "$SCRIPTS/ci-check.sh" "$SCRIPTS/check.sh" "$GITHUB_WORKSPACE/pr"
+
+      - name: Install gitleaks
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p bin
+          tar -xzf gitleaks.tar.gz -C bin gitleaks
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan the pull request commits for secrets
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gitleaks git --redact --no-banner --log-opts="${BASE_SHA}..${HEAD_SHA}" "$GITHUB_WORKSPACE/pr"
+
+  hook-tests:
+    name: hook-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Run the guard tests
+        run: sh scripts/guard/test-guard.sh
