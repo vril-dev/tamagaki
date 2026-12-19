@@ -1,0 +1,101 @@
+name: buildroot
+
+# Builds the QEMU aarch64 image with Buildroot and boots it with a self test
+# that checks tamagakid attaches at boot and blocks a source address.
+on:
+  pull_request:
+    paths:
+      - "buildroot/**"
+      - "bpf/**"
+      - "cmd/**"
+      - "internal/**"
+      - "configs/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/buildroot.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUILDROOT_VERSION: 2025.02.21
+  # Commit of the 2025.02.21 tag, so a moved tag cannot change the build.
+  BUILDROOT_COMMIT: 6b6878cd7492cbe4aa0850b649a07599569022c0
+  DEFCONFIG: tamagaki_qemu_aarch64_defconfig
+
+jobs:
+  qemu-aarch64:
+    name: image build and boot test (qemu aarch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tamagaki
+          persist-credentials: false
+
+      - name: Check out Buildroot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: buildroot/buildroot
+          ref: ${{ env.BUILDROOT_COMMIT }}
+          path: buildroot-src
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tamagaki/go.mod
+          cache: false
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc cpio rsync unzip file wget python3 qemu-system-arm
+
+      - name: Cache Buildroot downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dl
+          key: br-dl-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('tamagaki/buildroot/configs/*', 'tamagaki/go.sum') }}
+          restore-keys: br-dl-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Build the in-guest test binary
+        working-directory: tamagaki
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c \
+            -o buildroot/test/overlay/usr/libexec/tamagaki/xdpfilter.test ./internal/xdpfilter
+
+      - name: Configure
+        env:
+          BR2_DL_DIR: ${{ github.workspace }}/dl
+        run: |
+          make -C buildroot-src BR2_EXTERNAL="$GITHUB_WORKSPACE/tamagaki/buildroot" \
+            O="$GITHUB_WORKSPACE/out" "$DEFCONFIG"
+          # Add the self test to this build only.
+          echo 'BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_TAMAGAKI_PATH)/test/overlay"' >> out/.config
+          make -C out olddefconfig
+          grep -qx 'BR2_ROOTFS_OVERLAY=.*test/overlay"' out/.config
+
+      - name: Build
+        env:
+          BR2_DL_DIR: ${{ github.workspace }}/dl
+        run: |
+          if ! make -C out > build.log 2>&1; then
+            tail -n 200 build.log
+            exit 1
+          fi
+          tail -n 5 build.log
+          ls -l out/images
+
+      - name: Check the kernel config
+        run: |
+          tamagaki/buildroot/test/check-kernel-config.sh \
+            tamagaki/buildroot/board/tamagaki/linux.fragment \
+            out/build/linux-*/.config
+
+      - name: Boot and self test
+        run: |
+          file out/target/usr/bin/tamagakid
+          tamagaki/buildroot/test/run-qemu-selftest.sh out/images 1200

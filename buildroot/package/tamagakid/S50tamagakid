@@ -1,0 +1,65 @@
+#!/bin/sh
+#
+# tamagakid: XDP source-address filter.
+#
+# "stop" ends the daemon but leaves the pinned filter attached, so the
+# device stays protected. "detach" removes the filter.
+
+DAEMON=/usr/bin/tamagakid
+CONFIG=/etc/tamagaki/tamagakid.conf
+TEMPLATE=/usr/share/tamagaki/tamagakid.conf.example
+PIDFILE=/var/run/tamagakid.pid
+LOGFILE=/var/log/tamagakid.log
+
+[ -r /etc/default/tamagakid ] && . /etc/default/tamagakid
+
+start() {
+	printf 'Starting tamagakid: '
+	if [ ! -f "$CONFIG" ]; then
+		mkdir -p "$(dirname "$CONFIG")"
+		cp "$TEMPLATE" "$CONFIG"
+	fi
+	if ! "$DAEMON" -check -config "$CONFIG" >/dev/null; then
+		echo "FAIL (config)"
+		"$DAEMON" -check -config "$CONFIG"
+		return 1
+	fi
+	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
+		-c "exec $DAEMON -config $CONFIG >>$LOGFILE 2>&1"
+	status=$?
+	[ "$status" -eq 0 ] && echo "OK" || echo "FAIL"
+	return "$status"
+}
+
+stop() {
+	printf 'Stopping tamagakid (filter stays attached): '
+	start-stop-daemon -K -q -p "$PIDFILE"
+	status=$?
+	rm -f "$PIDFILE"
+	[ "$status" -eq 0 ] && echo "OK" || echo "FAIL"
+	return "$status"
+}
+
+reload() {
+	printf 'Reloading tamagakid rules: '
+	start-stop-daemon -K -q -s HUP -p "$PIDFILE"
+	status=$?
+	[ "$status" -eq 0 ] && echo "OK" || echo "FAIL"
+	return "$status"
+}
+
+case "$1" in
+	start|stop|reload)
+		"$1";;
+	restart)
+		stop
+		sleep 1
+		start;;
+	detach)
+		stop
+		sleep 1
+		"$DAEMON" -detach;;
+	*)
+		echo "Usage: $0 {start|stop|restart|reload|detach}"
+		exit 1
+esac

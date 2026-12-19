@@ -64,3 +64,9 @@ dkms.conf
 
 # The kernel-module pattern "*.mod*" above would hide the Go module file.
 !go.mod
+
+# The C dependency pattern "*.d" above would hide init.d directories.
+!init.d/
+
+# Test binary added to the Buildroot test overlay by CI
+/buildroot/test/overlay/usr/libexec/
