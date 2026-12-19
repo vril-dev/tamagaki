@@ -41,6 +41,7 @@ Tamagakiは、IoTデバイスを守るための軽量Linux組み込みセキュ�
 
 - [Design](docs/design.md)
 - [tamagakid (XDP source IP filter)](docs/tamagakid.md)
+- [Buildroot image](docs/buildroot.md)
 
 ## License
 
