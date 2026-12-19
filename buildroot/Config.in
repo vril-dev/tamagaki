@@ -1,0 +1,1 @@
+source "$BR2_EXTERNAL_TAMAGAKI_PATH/package/tamagakid/Config.in"

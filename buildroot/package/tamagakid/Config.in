@@ -1,0 +1,10 @@
+config BR2_PACKAGE_TAMAGAKID
+	bool "tamagakid"
+	depends on BR2_PACKAGE_HOST_GO_TARGET_ARCH_SUPPORTS
+	select BR2_PACKAGE_HOST_GO
+	help
+	  tamagaki's daemon. Loads the XDP source-address filter,
+	  pins it on the BPF filesystem and keeps its rules in step
+	  with /etc/tamagaki/tamagakid.conf.
+
+	  Needs a kernel with BPF, BPF_SYSCALL and XDP support.

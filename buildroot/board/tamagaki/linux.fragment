@@ -1,0 +1,30 @@
+# Kernel options tamagaki needs, on top of the board's own config.
+
+# BPF and the JIT
+CONFIG_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+
+# BTF for CO-RE (needs pahole on the build host). The debug-info choice
+# is only offered with DEBUG_KERNEL.
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+# CONFIG_DEBUG_INFO_REDUCED is not set
+# CONFIG_DEBUG_INFO_SPLIT is not set
+CONFIG_DEBUG_INFO_BTF=y
+
+# TC hooks (tcx) for the later L4 monitor
+CONFIG_NET_SCHED=y
+CONFIG_NET_SCH_INGRESS=y
+CONFIG_NET_CLS_BPF=y
+CONFIG_NET_CLS_ACT=y
+
+# Netfilter, connection tracking and nftables
+CONFIG_NETFILTER=y
+CONFIG_NF_CONNTRACK=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+
+# AF_PACKET
+CONFIG_PACKET=y

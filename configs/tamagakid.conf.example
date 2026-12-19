@@ -1,0 +1,22 @@
+# tamagakid configuration
+#
+# One directive per line. "#" starts a comment.
+# When several rules match a source address, the longest prefix wins.
+
+# Interfaces to protect (one line each, at least one).
+interface eth0
+
+# denylist: pass everything except "deny" sources (default).
+# allowlist: drop everything except "allow" sources.
+mode denylist
+
+# auto (default) tries the driver's native XDP and falls back to generic.
+xdp_mode auto
+
+# Log the packet counters this often (0 or absent = off).
+stats_interval 0
+
+# Rules: an address or a prefix. Examples use documentation addresses.
+deny 192.0.2.0/24
+allow 192.0.2.10
+deny 2001:db8:bad::/48
