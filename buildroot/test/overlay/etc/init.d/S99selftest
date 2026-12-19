@@ -1,0 +1,82 @@
+#!/bin/sh
+#
+# Boot-time self test, used by CI. Runs only when the kernel command line
+# has tamagaki.selftest=1. The host serves "ok" on 10.0.2.2:8000 (QEMU user
+# networking maps that to the host). Prints TAMAGAKI-SELFTEST: PASS or FAIL
+# and powers the machine off.
+
+grep -q 'tamagaki.selftest=1' /proc/cmdline || exit 0
+[ "$1" = start ] || exit 0
+
+CONF=/etc/tamagaki/tamagakid.conf
+LOG=/var/log/tamagakid.log
+URL=http://10.0.2.2:8000/ok
+failed=0
+
+say() { echo "selftest: $*"; }
+fail() { echo "selftest: FAIL: $*"; failed=1; }
+reachable() { [ "$(wget -q -T 3 -O - "$URL" 2>/dev/null)" = ok ]; }
+expect_open() { if reachable; then say "ok: host reachable ($1)"; else fail "host not reachable ($1)"; fi; }
+expect_blocked() { if reachable; then fail "host reachable, should be blocked ($1)"; else say "ok: host blocked ($1)"; fi; }
+
+say "kernel $(uname -r)"
+sleep 2
+
+# 1. tamagakid started at boot and pinned its attachment on eth0.
+pidof tamagakid >/dev/null || fail "tamagakid is not running"
+[ -e /sys/fs/bpf/tamagaki/link_eth0 ] || fail "no pinned attachment for eth0"
+grep 'msg=attached' "$LOG" | sed 's/^/selftest: log: /'
+expect_open "default config"
+
+# 2. Deny the host and reload.
+echo "deny 10.0.2.2" >> "$CONF"
+/etc/init.d/S50tamagakid reload >/dev/null
+sleep 1
+expect_blocked "after reload with deny 10.0.2.2"
+
+# 3. A crash leaves the pinned filter in force.
+kill -9 "$(pidof tamagakid)"
+sleep 1
+expect_blocked "after kill -9"
+
+# 4. A new start takes the pinned filter over.
+rm -f /var/run/tamagakid.pid
+/etc/init.d/S50tamagakid start >/dev/null
+sleep 2
+grep -q 'took over the pinned attachment' "$LOG" || fail "restart did not take over the pinned attachment"
+expect_blocked "after restart"
+
+# 5. Removing the rule opens the path again.
+sed -i '/^deny 10.0.2.2$/d' "$CONF"
+/etc/init.d/S50tamagakid reload >/dev/null
+sleep 1
+expect_open "after removing the rule"
+
+# 6. detach removes the filter.
+echo "deny 10.0.2.2" >> "$CONF"
+/etc/init.d/S50tamagakid reload >/dev/null
+sleep 1
+expect_blocked "before detach"
+/etc/init.d/S50tamagakid detach
+expect_open "after detach"
+[ -e /sys/fs/bpf/tamagaki ] && fail "pin directory still there after detach"
+
+# 7. The package's own tests, in this kernel, if the binary was added.
+if [ -x /usr/libexec/tamagaki/xdpfilter.test ]; then
+	if /usr/libexec/tamagaki/xdpfilter.test -test.v -test.count=1 > /tmp/gotest.log 2>&1; then
+		say "ok: go tests ($(grep -c -- '--- PASS' /tmp/gotest.log) passed, $(grep -c -- '--- SKIP' /tmp/gotest.log) skipped)"
+	else
+		cat /tmp/gotest.log
+		fail "go tests"
+	fi
+fi
+
+echo "tamagakid log:"
+sed 's/^/  /' "$LOG"
+if [ "$failed" -eq 0 ]; then
+	echo "TAMAGAKI-SELFTEST: PASS"
+else
+	echo "TAMAGAKI-SELFTEST: FAIL"
+fi
+sync
+poweroff -f
