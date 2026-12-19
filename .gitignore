@@ -64,3 +64,6 @@ dkms.conf
 
 # The kernel-module pattern "*.mod*" above would hide the Go module file.
 !go.mod
+
+# Test binary added to the Buildroot test overlay by CI
+/buildroot/test/overlay/usr/libexec/
