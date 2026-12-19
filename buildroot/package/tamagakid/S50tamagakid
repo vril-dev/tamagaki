@@ -24,11 +24,27 @@ start() {
 		"$DAEMON" -check -config "$CONFIG"
 		return 1
 	fi
-	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
-		-c "exec $DAEMON -config $CONFIG >>$LOGFILE 2>&1"
-	status=$?
-	[ "$status" -eq 0 ] && echo "OK" || echo "FAIL"
-	return "$status"
+	touch "$LOGFILE"
+	seen=$(wc -c < "$LOGFILE")
+	if ! start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
+		-c "exec $DAEMON -config $CONFIG >>$LOGFILE 2>&1"; then
+		echo "FAIL"
+		return 1
+	fi
+	# It runs in the background and reports problems, such as a missing
+	# interface, in its log. Wait until it has started or has ended.
+	tries=0
+	while [ "$tries" -lt 10 ]; do
+		sleep 1
+		if tail -c "+$((seen + 1))" "$LOGFILE" | grep -q 'msg=started'; then
+			echo "OK"
+			return 0
+		fi
+		kill -0 "$(cat "$PIDFILE")" 2>/dev/null || break
+		tries=$((tries + 1))
+	done
+	echo "FAIL (see $LOGFILE)"
+	return 1
 }
 
 stop() {

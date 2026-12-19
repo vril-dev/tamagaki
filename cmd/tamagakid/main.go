@@ -160,16 +160,24 @@ func run(log *slog.Logger, path, pinDir string, cfg *config.Config) error {
 	if err != nil {
 		log.Warn("remove outdated attachments", "err", err)
 	}
+	failed := 0
 	for _, name := range cfg.Interfaces {
 		mode, err := filter.Attach(name, attachMode(cfg.XDPMode))
 		if err != nil {
-			return err
+			// Go on, so that one missing interface does not leave the
+			// others without a filter.
+			log.Error("attach", "interface", name, "err", err)
+			failed++
+			continue
 		}
 		if mode == xdpfilter.AttachPinned {
 			log.Info("took over the pinned attachment", "interface", name)
 		} else {
 			log.Info("attached", "interface", name, "xdp_mode", mode, "pinned", pinDir != "")
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d interfaces have no filter", failed, len(cfg.Interfaces))
 	}
 	log.Info("started", "version", version, "mode", cfg.Mode, "rules", len(cfg.Rules))
 

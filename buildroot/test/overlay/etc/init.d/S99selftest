@@ -10,6 +10,7 @@ grep -q 'tamagaki.selftest=1' /proc/cmdline || exit 0
 
 CONF=/etc/tamagaki/tamagakid.conf
 LOG=/var/log/tamagakid.log
+DAEMON=/usr/bin/tamagakid
 URL=http://10.0.2.2:8000/ok
 failed=0
 
@@ -61,7 +62,21 @@ expect_blocked "before detach"
 expect_open "after detach"
 [ -e /sys/fs/bpf/tamagaki ] && fail "pin directory still there after detach"
 
-# 7. The package's own tests, in this kernel, if the binary was added.
+# 7. With a missing interface in the config, start reports a failure, but the
+# other interface is protected.
+echo "interface nosuch0" > /tmp/conf.new
+cat "$CONF" >> /tmp/conf.new
+cat /tmp/conf.new > "$CONF"
+if /etc/init.d/S50tamagakid start >/dev/null; then
+	fail "start did not report the missing interface"
+else
+	say "ok: start reports the missing interface"
+fi
+expect_blocked "eth0, with another interface missing"
+"$DAEMON" -detach >/dev/null
+expect_open "after the second detach"
+
+# 8. The package's own tests, in this kernel, if the binary was added.
 if [ -x /usr/libexec/tamagaki/xdpfilter.test ]; then
 	if /usr/libexec/tamagaki/xdpfilter.test -test.v -test.count=1 > /tmp/gotest.log 2>&1; then
 		say "ok: go tests ($(grep -c -- '--- PASS' /tmp/gotest.log) passed, $(grep -c -- '--- SKIP' /tmp/gotest.log) skipped)"
