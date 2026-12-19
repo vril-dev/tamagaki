@@ -2,6 +2,7 @@ name: commit-guard
 
 on:
   pull_request:
+    # "edited" also covers a change of the base branch.
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
@@ -44,7 +45,7 @@ jobs:
             echo "dir=$GITHUB_WORKSPACE/pr/scripts/guard" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check identity, messages, PR text and denied terms
+      - name: Check commit identity, messages, branch name and denied terms
         env:
           ALLOWED_AUTHOR_NAME: ${{ vars.ALLOWED_AUTHOR_NAME }}
           ALLOWED_AUTHOR_EMAIL: ${{ vars.ALLOWED_AUTHOR_EMAIL }}
@@ -52,8 +53,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
           SCRIPTS: ${{ steps.scripts.outputs.dir }}
         run: sh "$SCRIPTS/ci-check.sh" "$SCRIPTS/check.sh" "$GITHUB_WORKSPACE/pr"
 

@@ -6,7 +6,10 @@
 # Environment (set by the workflow):
 #   ALLOWED_AUTHOR_NAME, ALLOWED_AUTHOR_EMAIL   repository variables (required)
 #   DENYLIST                                    repository secret (optional)
-#   BASE_SHA, HEAD_SHA, HEAD_REF, PR_TITLE, PR_BODY
+#   BASE_SHA, HEAD_SHA, HEAD_REF
+#
+# The pull request title and description are not checked: only the commits
+# and the branch name go into the history.
 
 set -u
 
@@ -39,8 +42,6 @@ if ! sh "$check" commits "$ALLOWED_AUTHOR_NAME" "$ALLOWED_AUTHOR_EMAIL" "${BASE_
 fi
 
 printf '%s\n' "${HEAD_REF:-}" | sh "$check" text "branch name" || status=1
-printf '%s\n' "${PR_TITLE:-}" | sh "$check" text "pull request title" || status=1
-printf '%s\n' "${PR_BODY:-}" | sh "$check" text "pull request body" || status=1
 
 if [ "$status" -ne 0 ]; then
     echo "::error::Commit guard found problems; see the lines above."

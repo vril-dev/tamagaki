@@ -6,7 +6,7 @@
 #       message must not contain a blocked pattern or a denied term. With a
 #       denylist, the files and added lines of each commit are checked too.
 #   check.sh text <label>
-#       Checks text read from standard input (a branch name, a PR title, ...).
+#       Checks text read from standard input (for example a branch name).
 #
 # Environment:
 #   GUARD_DENYLIST_FILE           optional file, one term per line, "#" comments.
@@ -19,7 +19,7 @@
 
 set -u
 
-# Words that must never appear in commit messages, PR text or branch names.
+# Words that must never appear in commit messages, identities or branch names.
 # Matched case-insensitively as an extended regular expression.
 BLOCKED_PATTERN='claude|codex|antigravity|gemini|anthropic|openai|chatgpt|copilot|co-authored-by|generated with'
 

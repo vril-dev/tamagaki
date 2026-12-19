@@ -1,5 +1,6 @@
 #!/bin/sh
-# Tests for scripts/guard/check.sh and scripts/git-hooks/pre-push.
+# Tests for scripts/guard/check.sh, scripts/guard/ci-check.sh and
+# scripts/git-hooks/pre-push.
 # Builds throwaway repositories in a temporary directory.
 
 set -u
@@ -7,6 +8,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 check="$here/check.sh"
+ci_check="$here/ci-check.sh"
 hook="$root/scripts/git-hooks/pre-push"
 
 tmp=$(mktemp -d)
@@ -128,6 +130,36 @@ fi
 # --- text --------------------------------------------------------------------
 expect 0 "clean branch name passes" sh -c "printf '0.1.0\n' | sh '$check' text branch"
 expect 1 "branch name with a blocked word fails" sh -c "printf 'claude/fix\n' | sh '$check' text branch"
+
+# --- pull request check (ci-check.sh) -----------------------------------------
+run_ci() {
+    # run_ci [extra env assignments...]: runs ci-check.sh on base..HEAD.
+    (cd "$tmp/repo" && env ALLOWED_AUTHOR_NAME="$NAME" ALLOWED_AUTHOR_EMAIL="$EMAIL" \
+        BASE_SHA="$(git rev-parse base)" HEAD_SHA="$(git rev-parse HEAD)" \
+        HEAD_REF=0.1.0 DENYLIST= "$@" sh "$ci_check" "$check" "$tmp/repo")
+}
+
+new_repo
+commit_with "Add parser"
+expect 0 "pr check passes clean commits" run_ci
+expect 0 "pr check ignores a signature line in the PR description" \
+    run_ci PR_TITLE="Add parser (Claude)" PR_BODY="Generated with Claude Code"
+expect 1 "pr check fails without repository variables" run_ci ALLOWED_AUTHOR_NAME=
+expect 1 "pr check fails on a blocked branch name" run_ci HEAD_REF=claude/fix
+
+new_repo
+commit_with "Add parser
+
+Co-Authored-By: Someone <someone@example.com>"
+expect 1 "pr check still fails on a commit trailer" run_ci
+
+new_repo
+commit_with "Add parser" GIT_AUTHOR_NAME=Other GIT_AUTHOR_EMAIL=other@example.com
+expect 1 "pr check still fails on another author" run_ci
+
+new_repo
+commit_with "Mention SecretWord here"
+expect 1 "pr check uses the DENYLIST secret on commits" run_ci DENYLIST=secretword
 
 # --- pre-push hook -----------------------------------------------------------
 new_repo
