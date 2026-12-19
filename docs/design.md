@@ -4,7 +4,7 @@
 
 ## 1. 概要
 
-TAMAGAKIはtukuyomi-edgeyをベースにしたIoTデバイス向け軽量Linux組み込みセキュリティエージェントである。  
+TAMAGAKIはIoTデバイス向けの軽量Linux組み込みセキュリティエージェントである。ユーザー空間の本体は静的Goバイナリ `tamagakid`（仮称）で、L7の検査が必要な機器にだけ、任意部品としてtukuyomi-core（WAF）を追加する。  
 デバイスに直接組み込むことで、通信経路（インターネット側・LAN内直接アクセス）に関わらず全トラフィックを監視・制御する。L2〜L4 レベルでの介入に加え、アウトバウンド不正監視・IDS を小規模 IoT 環境向けに実装する。
 
 ---
@@ -41,7 +41,7 @@ TAMAGAKIはデバイス自身に組み込むことでこの問題を解決する
 - L2: MACアドレスフィルタリング
 - L3: IPファイアウォール（nftables）
 - L4: TCP/UDP接続追跡・ポートスキャン検知
-- L7: アウトバウンド通信検査・プロトコル検査
+- L7: アウトバウンド通信検査・プロトコル検査（任意部品のtukuyomi-coreで対応。標準構成には含めない）
 
 ---
 
@@ -60,8 +60,8 @@ TAMAGAKIはデバイス自身に組み込むことでこの問題を解決する
 │  │                                  │ │
 │  │  L3  IPファイアウォール・nftables  │ │
 │  │  L4  接続追跡・異常検知            │ │
-│  │  L7  アウトバウンド監視            │ │
-│  │      IDS                         │ │
+│  │  IDS アウトバウンド監視            │ │
+│  │  (L7 任意: tukuyomi-core)          │ │
 │  └────────────────────────────────┘ │
 │       │                              │
 │      eth0                            │
@@ -81,13 +81,13 @@ NICにパケット到着（着信）/ NICからパケット送出（発信）
    XDP hook  ← eBPF: 既知の悪性IPを即ドロップ (L3)
        │
        ▼
-   TC hook   ← eBPF: フロー統計・異常検知 (L4)
+   TC hook   ← eBPF (tcx): フロー統計・異常検知 (L4)
        │
        ▼
    nf_conntrack  ← 接続状態追跡
        │
        ▼
-   tukuyomi (Go userspace)
+   tamagakid (Go userspace, 静的バイナリ)
        ├── アウトバウンド宛先検査
        └── IDSアラート・ルール動的更新
 ```
@@ -96,10 +96,12 @@ NICにパケット到着（着信）/ NICからパケット送出（発信）
 
 | レイヤー | 技術 |
 |---|---|
-| カーネル内高速処理 | eBPF / XDP / TC BPF |
+| カーネル | Linux 6.18 LTS |
+| カーネル内高速処理 | eBPF / XDP / TC BPF（tcxで接続） |
 | ファイアウォール | nftables |
 | 接続追跡 | nf_conntrack |
-| IDS・監視 | Go + cilium/ebpf |
+| IDS・監視 | tamagakid（Go + cilium/ebpf、BTF/CO-RE） |
+| L7検査（任意） | tukuyomi-core |
 | パケットキャプチャ | AF_PACKET / gopacket |
 
 ---
@@ -108,7 +110,11 @@ NICにパケット到着（着信）/ NICからパケット送出（発信）
 
 ### 4.1 ベース OS
 
-**Buildroot** を採用する。
+**Buildroot** を採用する。長期サポート（LTS）版の **Buildroot 2025.02.x** に固定する。
+
+- 2025.02 からLTSのサポート期間は3年に延長された。次のLTSは2027.02の予定で、出たら移行を検討する
+- 3か月ごとに出る通常版はLTSではないため、製品のベースには使わない
+- カーネルは Buildroot 同梱の既定ではなく、**Linux 6.18 LTS** を指定してビルドする（6.18 は2028年12月までサポート予定）
 
 採用理由:
 - ARMクロスコンパイルにネイティブ対応しており、IoT向けハードウェアへの対応が容易
@@ -122,8 +128,10 @@ NICにパケット到着（着信）/ NICからパケット送出（発信）
 ```
 CONFIG_BPF=y
 CONFIG_BPF_SYSCALL=y
-CONFIG_XDP_SOCKETS=y
+CONFIG_BPF_JIT=y        # eBPFのJIT実行
+CONFIG_DEBUG_INFO_BTF=y # CO-RE用のBTF（CONFIG_DEBUG_INFOとビルド時のpaholeが前提）
 CONFIG_NET_CLS_BPF=y
+CONFIG_NET_SCH_INGRESS=y # TC eBPF（tcx）の接続先
 CONFIG_NETFILTER=y
 CONFIG_NF_CONNTRACK=y
 CONFIG_AF_PACKET=y
@@ -131,22 +139,26 @@ CONFIG_IP_ADVANCED_ROUTER=y
 CONFIG_DM_CRYPT=y        # ストレージ暗号化
 ```
 
+- `CONFIG_XDP_SOCKETS` は AF_XDP を使う場合だけ必要で、XDPによるフィルタには不要なため外した
+- TC側のeBPFは、従来のcls_bpfではなく、6.6以降のtcx（BPFリンクで接続する方式）を使う方針とする
+
 ### 4.3 最小 rootfs 構成
 
 ```
 Buildroot rootfs (~30MB)
 ├── BusyBox          (init + 基本コマンド)
 ├── Linux kernel     (eBPF/XDP/nf_conntrack 有効)
-├── tukuyomi-edge   (静的バイナリ CGO_ENABLED=0)
+├── tamagakid        (静的バイナリ CGO_ENABLED=0)
+├── tukuyomi-core    (任意: L7が必要な機器のみ)
 ├── eBPF プログラム  (.o ファイル)
 └── 設定ファイル
 ```
 
-tukuyomiは静的バイナリとしてビルドするため、glibc等のランタイム依存がなく最小 rootfsでそのまま動作する。
+tamagakidは静的バイナリとしてビルドするため、glibc等のランタイム依存がなく最小 rootfsでそのまま動作する。
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  go build -ldflags="-s -w" -o tukuyomi-proxy ./cmd/...
+  go build -ldflags="-s -w" -o tamagakid ./cmd/tamagakid
 ```
 
 ---
@@ -180,7 +192,7 @@ IoT環境は無人運用が前提のため、更新失敗でデバイスが文�
 ```
 C で起動
    │
-   ├── 起動後、X秒以内にtukuyomiが「正常」をブートローダーに通知
+   ├── 起動後、X秒以内にtamagakidが「正常」をブートローダーに通知
    │        → Cを正式採用
    │
    └── タイムアウト（通知なし）
@@ -210,7 +222,7 @@ Aパーティションはブートローダーレベルで書き込みを禁止�
 [イメージ配信サーバー (S3等)]
        ▲
        │ pull（定期または手動トリガー）
-[tukuyomiエージェント]
+[tamagakid]
   署名検証 → OKならCに書き込み → 再起動
 ```
 
@@ -219,6 +231,7 @@ Aパーティションはブートローダーレベルで書き込みを禁止�
 - デバイスは自分から取りに行く **pull 型** を採用する。管理サーバーからデバイスへのインバウンド穴を開けずに済むためセキュリティ上好ましい。
 - 更新は「パッケージ個別適用」ではなく「イメージ丸ごと入れ替え」とする。ルーターのファームウェア更新と同じ思想。
 - Aパーティションの更新は頻度が低いため、手動・物理・閉域LANでの対応で許容する。
+- 更新の実装方式は**検討中**とする。更新スクリプトを自作するか、Buildrootに用意されている実績のある仕組み（RAUC、SWUpdate）を使うかを比較して決める。後者はA/B切替、署名検証、U-Bootとの連携を備えている。
 
 ---
 
@@ -243,7 +256,7 @@ Aパーティションはブートローダーレベルで書き込みを禁止�
 デバイス自身のOTA更新トラフィックはTAMAGAKIが検査・署名検証する。
 
 ```
-tukuyomi エージェント → [署名検証 + 宛先確認] → メーカーのOTAサーバー
+tamagakid → [署名検証 + 宛先確認] → メーカーのOTAサーバー
         │
         ├── 署名検証（改ざん検知）
         ├── 宛先ホワイトリスト確認
@@ -262,7 +275,7 @@ tukuyomi エージェント → [署名検証 + 宛先確認] → メーカー�
 eBPF (カーネル内):
   宛先IPをMAPに記録しながら通過させる
 
-Go (tukuyomi userspace):
+Go (tamagakid):
   MAPを監視
   「昨日まで通信していなかったIPへの接続」を検知
   → C2通信の疑い → アラート発火
@@ -289,14 +302,14 @@ NIC1ポートで動作するため、Linux が動くARMボード全般が対象�
 | Raspberry Pi 4 | Cortex-A72 | 2〜8GB | 開発・検証用途 |
 | 汎用 ARM SoC | Cortex-A系 | 256MB〜 | 製品組み込み想定 |
 
-eBPF/XDPの動作には、Linux 5.x以上のカーネルが必要。
+カーネルは Linux 6.18 LTS を基準とする（tcx、BTF/CO-REを前提にするため）。ボード側のBSPが6.18に未対応の場合は、6.12 LTS を代替とする。
 
 ---
 
 ## 10. 今後の優先課題
 
 1. Buildrootの初期構成（カーネル config・最小rootfs）
-2. tukuyomi-proxy の静的バイナリビルド確認（ARM64）
+2. tamagakid の静的バイナリビルド確認（ARM64）
 3. A/B/Cパーティション構成とU-Bootのwatchdog設定
 4. eBPFプログラムの初期実装（XDPでのIPフィルタリング）
 5. CIパイプラインへのCVEスキャン組み込み
