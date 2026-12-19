@@ -61,6 +61,7 @@ dkms.conf
 
 # Build output
 /bin/
+/dist/
 
 # The kernel-module pattern "*.mod*" above would hide the Go module file.
 !go.mod
