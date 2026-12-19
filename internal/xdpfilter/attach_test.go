@@ -3,55 +3,87 @@
 package xdpfilter
 
 import (
+	"errors"
 	"net"
+	"os"
+	"slices"
 	"testing"
 	"time"
 )
 
-// TestAttachLoopback attaches the filter to the loopback interface and sends
-// real UDP packets through it. Only the source address 127.0.0.2 is denied, so
-// other loopback traffic on the machine is not affected.
+// These tests attach the filter to the loopback interface and send real UDP
+// packets through it. Only the sources 127.0.0.2 and 127.0.0.3 are ever
+// denied, so other loopback traffic on the machine is not affected.
+
+type udpProbe struct {
+	t  *testing.T
+	ln *net.UDPConn
+}
+
+func newProbe(t *testing.T) *udpProbe {
+	t.Helper()
+	ln, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return &udpProbe{t: t, ln: ln}
+}
+
+// arrives sends one datagram from src and reports whether it was delivered.
+func (p *udpProbe) arrives(src net.IP) bool {
+	p.t.Helper()
+	c, err := net.DialUDP("udp4", &net.UDPAddr{IP: src}, p.ln.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		p.t.Fatalf("dial from %v: %v", src, err)
+	}
+	defer c.Close()
+	msg := src.String() + time.Now().String()
+	if _, err := c.Write([]byte(msg)); err != nil {
+		p.t.Fatalf("send from %v: %v", src, err)
+	}
+	buf := make([]byte, 128)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		p.ln.SetReadDeadline(deadline)
+		n, _, err := p.ln.ReadFromUDP(buf)
+		if err != nil {
+			return false
+		}
+		if string(buf[:n]) == msg {
+			return true
+		}
+	}
+}
+
+var (
+	src2 = net.IPv4(127, 0, 0, 2)
+	src3 = net.IPv4(127, 0, 0, 3)
+)
+
+func attachLo(t *testing.T, f *Filter) AttachMode {
+	t.Helper()
+	mode, err := f.Attach("lo", AttachAuto)
+	if err != nil {
+		t.Skipf("cannot attach XDP to lo here: %v", err)
+	}
+	return mode
+}
+
 func TestAttachLoopback(t *testing.T) {
 	f := loadForTest(t)
 	if err := f.Apply(Ruleset{Entries: []Entry{deny("127.0.0.2/32")}}); err != nil {
 		t.Fatal(err)
 	}
-	mode, err := f.Attach("lo", AttachAuto)
-	if err != nil {
-		t.Skipf("cannot attach XDP to lo here: %v", err)
-	}
-	t.Logf("attached to lo in %v mode", mode)
+	t.Logf("attached to lo in %v mode", attachLo(t, f))
+	p := newProbe(t)
 
-	ln, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	if p.arrives(src2) {
+		t.Fatal("packet from the denied source arrived")
 	}
-	defer ln.Close()
-
-	send := func(src net.IP, msg string) {
-		t.Helper()
-		c, err := net.DialUDP("udp4", &net.UDPAddr{IP: src}, ln.LocalAddr().(*net.UDPAddr))
-		if err != nil {
-			t.Fatalf("dial from %v: %v", src, err)
-		}
-		defer c.Close()
-		if _, err := c.Write([]byte(msg)); err != nil {
-			t.Fatalf("send from %v: %v", src, err)
-		}
+	if !p.arrives(src3) {
+		t.Fatal("packet from another source was dropped")
 	}
-	send(net.IPv4(127, 0, 0, 2), "denied")
-	send(net.IPv4(127, 0, 0, 3), "allowed")
-
-	buf := make([]byte, 64)
-	ln.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, _, err := ln.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("no packet arrived: %v", err)
-	}
-	if got := string(buf[:n]); got != "allowed" {
-		t.Fatalf("first packet = %q, want %q (the denied one got through)", got, "allowed")
-	}
-
 	c, err := f.Counters()
 	if err != nil {
 		t.Fatal(err)
@@ -63,10 +95,121 @@ func TestAttachLoopback(t *testing.T) {
 	if err := f.Detach("lo"); err != nil {
 		t.Fatalf("Detach: %v", err)
 	}
-	send(net.IPv4(127, 0, 0, 2), "after detach")
-	ln.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, _, err = ln.ReadFromUDP(buf)
-	if err != nil || string(buf[:n]) != "after detach" {
-		t.Fatalf("after Detach: got %q, %v; want the packet to arrive", buf[:n], err)
+	if !p.arrives(src2) {
+		t.Fatal("after Detach the packet still did not arrive")
+	}
+}
+
+// pinDirForTest returns a fresh directory on the BPF filesystem, or skips.
+func pinDirForTest(t *testing.T) string {
+	t.Helper()
+	if err := preparePinDir("/sys/fs/bpf"); err != nil {
+		t.Skipf("no BPF filesystem here: %v", err)
+	}
+	dir, err := os.MkdirTemp("/sys/fs/bpf", "tamagaki-test-")
+	if err != nil {
+		t.Skipf("cannot create a pin directory: %v", err)
+	}
+	t.Cleanup(func() { Remove(dir) })
+	return dir
+}
+
+func openPinned(t *testing.T, dir string) *Filter {
+	t.Helper()
+	f, err := Open(Options{PinDir: dir})
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			t.Skipf("cannot load BPF here: %v", err)
+		}
+		t.Fatalf("Open: %v", err)
+	}
+	return f
+}
+
+// TestPinnedSurvivesExit checks that a pinned filter keeps filtering after
+// its process lets go, that the next process takes it over without a gap,
+// and that Remove takes it away.
+func TestPinnedSurvivesExit(t *testing.T) {
+	dir := pinDirForTest(t)
+	p := newProbe(t)
+
+	// First "process": install rules, attach, let go without detaching.
+	f1 := openPinned(t, dir)
+	if err := f1.Apply(Ruleset{Entries: []Entry{deny("127.0.0.2/32")}}); err != nil {
+		t.Fatal(err)
+	}
+	if mode := attachLo(t, f1); mode == AttachPinned {
+		t.Fatal("first attach reported a pinned attachment")
+	}
+	if err := f1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if p.arrives(src2) {
+		t.Fatal("after Close the filter was gone: denied packet arrived")
+	}
+
+	// Second "process": reuses the pinned maps (rules and counters).
+	f2 := openPinned(t, dir)
+	if p.arrives(src2) {
+		t.Fatal("after reopening, the pinned rules were not in force")
+	}
+	c, err := f2.Counters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c[DropDenyRule] < 2 {
+		t.Fatalf("pinned counters: drop_deny_rule = %d, want at least 2", c[DropDenyRule])
+	}
+	if mode := attachLo(t, f2); mode != AttachPinned {
+		t.Fatalf("second attach mode = %v, want the pinned attachment", mode)
+	}
+	if err := f2.Apply(Ruleset{Entries: []Entry{deny("127.0.0.3/32")}}); err != nil {
+		t.Fatal(err)
+	}
+	if !p.arrives(src2) || p.arrives(src3) {
+		t.Fatal("new rules not in force after takeover")
+	}
+	if err := f2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Explicit removal.
+	done, err := Remove(dir)
+	if err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if !slices.Equal(done, []string{"lo"}) {
+		t.Fatalf("Remove detached %v, want [lo]", done)
+	}
+	if !p.arrives(src3) {
+		t.Fatal("after Remove the packet still did not arrive")
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pin directory still exists: %v", err)
+	}
+}
+
+func TestDetachOthers(t *testing.T) {
+	dir := pinDirForTest(t)
+	p := newProbe(t)
+	f := openPinned(t, dir)
+	if err := f.Apply(Ruleset{Entries: []Entry{deny("127.0.0.2/32")}}); err != nil {
+		t.Fatal(err)
+	}
+	attachLo(t, f)
+	f.Close()
+
+	// A later process that is configured for other interfaces only.
+	g := openPinned(t, dir)
+	defer g.Close()
+	done, err := g.DetachOthers([]string{"eth0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(done, []string{"lo"}) {
+		t.Fatalf("DetachOthers = %v, want [lo]", done)
+	}
+	if !p.arrives(src2) {
+		t.Fatal("stale attachment on lo was not removed")
 	}
 }

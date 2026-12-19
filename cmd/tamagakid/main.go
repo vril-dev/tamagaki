@@ -3,11 +3,16 @@
 // Command tamagakid loads tamagaki's XDP source-address filter, attaches it to
 // the configured interfaces and keeps its rules in step with the config file.
 //
+// The program, its maps and the interface attachments are pinned on the BPF
+// filesystem (-pin-dir), so filtering goes on when tamagakid stops or crashes.
+// The next start takes the pinned filter over without a gap. Only
+// "tamagakid -detach" removes it.
+//
 // Signals:
 //
 //	SIGHUP           reload the config file and replace the rules atomically
 //	SIGUSR1          log the packet counters
-//	SIGINT, SIGTERM  log the counters, detach and exit
+//	SIGINT, SIGTERM  log the counters and exit (the pinned filter stays)
 package main
 
 import (
@@ -28,11 +33,16 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-const defaultConfig = "/etc/tamagaki/tamagakid.conf"
+const (
+	defaultConfig = "/etc/tamagaki/tamagakid.conf"
+	defaultPinDir = "/sys/fs/bpf/tamagaki"
+)
 
 func main() {
 	configPath := flag.String("config", defaultConfig, "path to the config file")
+	pinDir := flag.String("pin-dir", defaultPinDir, "BPF filesystem directory for the pinned filter (empty: do not pin)")
 	check := flag.Bool("check", false, "check the config file and exit")
+	detach := flag.Bool("detach", false, "remove the pinned filter from all interfaces and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
@@ -43,6 +53,24 @@ func main() {
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "tamagakid: unexpected argument %q\n", flag.Arg(0))
 		os.Exit(2)
+	}
+	if *detach {
+		if *pinDir == "" {
+			fmt.Fprintln(os.Stderr, "tamagakid: -detach needs -pin-dir")
+			os.Exit(2)
+		}
+		names, err := xdpfilter.Remove(*pinDir)
+		for _, name := range names {
+			fmt.Println("detached", name)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tamagakid: %v\n", err)
+			os.Exit(1)
+		}
+		if len(names) == 0 {
+			fmt.Println("nothing pinned in", *pinDir)
+		}
+		return
 	}
 
 	cfg, err := config.Load(*configPath)
@@ -56,7 +84,7 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if err := run(log, *configPath, cfg); err != nil {
+	if err := run(log, *configPath, *pinDir, cfg); err != nil {
 		log.Error("exiting", "err", err)
 		os.Exit(1)
 	}
@@ -94,21 +122,26 @@ func attachMode(m config.XDPMode) xdpfilter.AttachMode {
 	}
 }
 
-func run(log *slog.Logger, path string, cfg *config.Config) error {
-	filter, err := xdpfilter.Load()
+func run(log *slog.Logger, path, pinDir string, cfg *config.Config) error {
+	filter, err := xdpfilter.Open(xdpfilter.Options{PinDir: pinDir})
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err := filter.Close(); err != nil {
+		err := filter.Close()
+		switch {
+		case err != nil:
 			log.Warn("cleanup", "err", err)
-		} else {
+		case pinDir != "":
+			log.Info("stopped; the pinned filter stays attached", "pin_dir", pinDir)
+		default:
 			log.Info("detached")
 		}
 	}()
 
 	// Rules go in before the program is attached, so no packet is ever
-	// judged without them.
+	// judged without them. A pinned filter from an earlier run keeps its
+	// rules in force until this point.
 	if err := filter.Apply(ruleset(cfg)); err != nil {
 		return err
 	}
@@ -117,7 +150,18 @@ func run(log *slog.Logger, path string, cfg *config.Config) error {
 		if err != nil {
 			return err
 		}
-		log.Info("attached", "interface", name, "xdp_mode", mode)
+		if mode == xdpfilter.AttachPinned {
+			log.Info("took over the pinned attachment", "interface", name)
+		} else {
+			log.Info("attached", "interface", name, "xdp_mode", mode, "pinned", pinDir != "")
+		}
+	}
+	stale, err := filter.DetachOthers(cfg.Interfaces)
+	for _, name := range stale {
+		log.Info("detached an interface no longer in the config", "interface", name)
+	}
+	if err != nil {
+		log.Warn("detach interfaces no longer in the config", "err", err)
 	}
 	log.Info("started", "version", version, "mode", cfg.Mode, "rules", len(cfg.Rules))
 

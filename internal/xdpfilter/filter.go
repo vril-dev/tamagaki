@@ -7,11 +7,16 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 )
 
 // Rule value bits. Keep in sync with bpf/xdp_filter.c.
@@ -56,6 +61,8 @@ func (m AttachMode) String() string {
 		return "native"
 	case AttachGeneric:
 		return "generic"
+	case AttachPinned:
+		return "pinned"
 	default:
 		return "auto"
 	}
@@ -63,16 +70,39 @@ func (m AttachMode) String() string {
 
 // Filter is the loaded XDP program with its maps and attachments.
 type Filter struct {
-	mu    sync.Mutex
-	objs  xdpfilterObjects
-	inner *ebpf.MapSpec
-	trie  *ebpf.Map // the trie currently in the rules slot
-	links map[string]link.Link
+	mu     sync.Mutex
+	objs   xdpfilterObjects
+	inner  *ebpf.MapSpec
+	trie   *ebpf.Map // our handle on the trie in the rules slot, if we made it
+	links  map[string]link.Link
+	pinDir string
 }
 
-// Load loads the program and its maps into the kernel. Nothing is attached
-// yet and no rules are set: until Apply is called, every packet passes.
-func Load() (*Filter, error) {
+// Options controls how the filter is loaded.
+type Options struct {
+	// PinDir is a directory on a BPF filesystem (usually under
+	// /sys/fs/bpf). When set, the maps and the interface attachments are
+	// pinned there, so the filter keeps running after the process exits or
+	// crashes, and the next Open picks them up again. Empty means nothing
+	// is pinned and everything is removed when the process exits.
+	PinDir string
+}
+
+// Pinned object names inside PinDir.
+const (
+	pinRules      = "rules"
+	pinCounters   = "counters"
+	pinLinkPrefix = "link_"
+)
+
+// Load loads an unpinned filter. See Open.
+func Load() (*Filter, error) { return Open(Options{}) }
+
+// Open loads the program into the kernel. With Options.PinDir, maps already
+// pinned there are reused, so the rules a previous process installed stay in
+// force until Apply replaces them. Nothing is attached yet. Without a pinned
+// rule set, every packet passes until Apply is called.
+func Open(opts Options) (*Filter, error) {
 	// Kernels before 5.11 charge BPF memory to RLIMIT_MEMLOCK.
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock limit: %w", err)
@@ -85,11 +115,24 @@ func Load() (*Filter, error) {
 	if inner == nil {
 		return nil, errors.New("rules map has no inner map definition")
 	}
-	f := &Filter{inner: inner.Copy(), links: map[string]link.Link{}}
-	if err := spec.LoadAndAssign(&f.objs, nil); err != nil {
+	f := &Filter{inner: inner.Copy(), links: map[string]link.Link{}, pinDir: opts.PinDir}
+
+	var copts ebpf.CollectionOptions
+	if opts.PinDir != "" {
+		if err := preparePinDir(opts.PinDir); err != nil {
+			return nil, err
+		}
+		spec.Maps[xdpfilterMapRules].Pinning = ebpf.PinByName
+		spec.Maps[xdpfilterMapCounters].Pinning = ebpf.PinByName
+		copts.Maps.PinPath = opts.PinDir
+	}
+	if err := spec.LoadAndAssign(&f.objs, &copts); err != nil {
 		var verr *ebpf.VerifierError
-		if errors.As(err, &verr) {
+		switch {
+		case errors.As(err, &verr):
 			return nil, fmt.Errorf("load program: %+v", verr)
+		case errors.Is(err, ebpf.ErrMapIncompatible):
+			return nil, fmt.Errorf("maps pinned in %s do not match this version; remove them first: %w", opts.PinDir, err)
 		}
 		return nil, fmt.Errorf("load program: %w", err)
 	}
@@ -183,9 +226,15 @@ func (f *Filter) Apply(rs Ruleset) error {
 	return nil
 }
 
+// AttachPinned is reported by Attach when an attachment pinned by an
+// earlier process was taken over instead of making a new one.
+const AttachPinned AttachMode = -1
+
 // Attach attaches the program to the named interface and returns the mode in
-// use. The attachment is a BPF link: it goes away when Detach or Close is
-// called, or when the process exits.
+// use. The attachment is a BPF link. Unpinned, it goes away when Detach or
+// Close is called or the process exits. Pinned (Options.PinDir), it stays
+// until Detach or Remove; if an earlier process left one for this interface,
+// it is switched to this process's program in one step and reused.
 func (f *Filter) Attach(ifname string, mode AttachMode) (AttachMode, error) {
 	iface, err := net.InterfaceByName(ifname)
 	if err != nil {
@@ -195,6 +244,21 @@ func (f *Filter) Attach(ifname string, mode AttachMode) (AttachMode, error) {
 	defer f.mu.Unlock()
 	if _, ok := f.links[ifname]; ok {
 		return mode, fmt.Errorf("interface %q: already attached", ifname)
+	}
+
+	pinPath := ""
+	if f.pinDir != "" {
+		pinPath = filepath.Join(f.pinDir, pinLinkPrefix+ifname)
+		if l, err := link.LoadPinnedLink(pinPath, nil); err == nil {
+			if err := l.Update(f.objs.XdpFilter); err != nil {
+				l.Close()
+				return mode, fmt.Errorf("interface %q: switch pinned attachment to the new program: %w", ifname, err)
+			}
+			f.links[ifname] = l
+			return AttachPinned, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return mode, fmt.Errorf("interface %q: open pinned attachment: %w", ifname, err)
+		}
 	}
 
 	try := func(flags link.XDPAttachFlags) (link.Link, error) {
@@ -226,11 +290,17 @@ func (f *Filter) Attach(ifname string, mode AttachMode) (AttachMode, error) {
 	if err != nil {
 		return mode, fmt.Errorf("attach to %q: %w", ifname, err)
 	}
+	if pinPath != "" {
+		if err := l.Pin(pinPath); err != nil {
+			l.Close()
+			return mode, fmt.Errorf("interface %q: pin attachment: %w", ifname, err)
+		}
+	}
 	f.links[ifname] = l
 	return used, nil
 }
 
-// Detach removes the program from the named interface.
+// Detach removes the program from the named interface, pinned or not.
 func (f *Filter) Detach(ifname string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -239,7 +309,125 @@ func (f *Filter) Detach(ifname string) error {
 		return fmt.Errorf("interface %q: not attached", ifname)
 	}
 	delete(f.links, ifname)
-	return l.Close()
+	return unpinAndClose(l)
+}
+
+// DetachOthers detaches pinned attachments left by an earlier process on
+// interfaces that are not in keep, and returns their names.
+func (f *Filter) DetachOthers(keep []string) ([]string, error) {
+	if f.pinDir == "" {
+		return nil, nil
+	}
+	names, err := pinnedLinks(f.pinDir)
+	if err != nil {
+		return nil, err
+	}
+	var done []string
+	var errs []error
+	for _, name := range names {
+		if slices.Contains(keep, name) {
+			continue
+		}
+		if err := removeLink(filepath.Join(f.pinDir, pinLinkPrefix+name)); err != nil {
+			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
+			continue
+		}
+		done = append(done, name)
+	}
+	return done, errors.Join(errs...)
+}
+
+// Remove detaches every attachment pinned in pinDir and removes the pinned
+// maps and the directory, returning the detached interface names. A process
+// that still holds the filter open keeps it running until it exits.
+func Remove(pinDir string) ([]string, error) {
+	names, err := pinnedLinks(pinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var done []string
+	var errs []error
+	for _, name := range names {
+		if err := removeLink(filepath.Join(pinDir, pinLinkPrefix+name)); err != nil {
+			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
+			continue
+		}
+		done = append(done, name)
+	}
+	for _, m := range []string{pinRules, pinCounters} {
+		if err := os.Remove(filepath.Join(pinDir, m)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 0 {
+		if err := os.Remove(pinDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return done, errors.Join(errs...)
+}
+
+func pinnedLinks(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if name, ok := strings.CutPrefix(e.Name(), pinLinkPrefix); ok {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+func removeLink(path string) error {
+	l, err := link.LoadPinnedLink(path, nil)
+	if err != nil {
+		return err
+	}
+	return unpinAndClose(l)
+}
+
+func unpinAndClose(l link.Link) error {
+	// Unpin does nothing for an attachment that was never pinned.
+	return errors.Join(l.Unpin(), l.Close())
+}
+
+// bpfFSMagic is BPF_FS_MAGIC from include/uapi/linux/magic.h.
+const bpfFSMagic = 0xcafe4a11
+
+// preparePinDir makes sure dir is on a BPF filesystem and exists. If dir is
+// under /sys/fs/bpf and nothing is mounted there yet, a BPF filesystem is
+// mounted, as minimal systems often do not mount one at boot.
+func preparePinDir(dir string) error {
+	const bpffs = "/sys/fs/bpf"
+	dir = filepath.Clean(dir)
+	if dir == bpffs || strings.HasPrefix(dir, bpffs+"/") {
+		var st unix.Statfs_t
+		if err := unix.Statfs(bpffs, &st); err != nil {
+			return fmt.Errorf("%s: %w", bpffs, err)
+		}
+		if st.Type != bpfFSMagic {
+			if err := unix.Mount("bpf", bpffs, "bpf", 0, "mode=0700"); err != nil {
+				return fmt.Errorf("mount a BPF filesystem on %s: %w", bpffs, err)
+			}
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return fmt.Errorf("%s: %w", dir, err)
+	}
+	if st.Type != bpfFSMagic {
+		return fmt.Errorf("%s is not on a BPF filesystem (mount one with: mount -t bpf bpf <dir>)", dir)
+	}
+	return nil
 }
 
 // Counter identifies one packet counter. Keep in sync with bpf/xdp_filter.c.
@@ -291,7 +479,8 @@ func (f *Filter) Counters() (Counters, error) {
 	return out, nil
 }
 
-// Close detaches the program from every interface and releases the maps.
+// Close releases this process's handles. Unpinned attachments are removed;
+// pinned ones, and the pinned maps, stay in the kernel and keep filtering.
 func (f *Filter) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
