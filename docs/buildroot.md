@@ -56,6 +56,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -smp 2 -m 512 -nographic \
 
 - 起動時に `/etc/init.d/S50tamagakid` がtamagakidを起動します。`eth0` に取り付け、フィルタを固定します
 - 設定は `/etc/tamagaki/tamagakid.conf` です。初回の起動時に、例 `/usr/share/tamagaki/tamagakid.conf.example` を写して作ります
+- 起動スクリプトは、tamagakidがフィルタを取り付け終えるまで待ち、`OK` か `FAIL` を表示します
 - ログは `/var/log/tamagakid.log` に出ます
 
 | 操作 | 動作 |
@@ -75,6 +76,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -smp 2 -m 512 -nographic \
 4. 起動し直すと、固定したフィルタを引き継ぐ
 5. ルールを消して読み直すと、また届く
 6. `detach` でフィルタが外れる
-7. tamagakidのテスト（`internal/xdpfilter`）を、イメージのカーネルの上でも実行する
+7. 設定したインターフェースの1つがないと、起動スクリプトが失敗を知らせ、残りのインターフェースは守られる
+8. tamagakidのテスト（`internal/xdpfilter`）を、イメージのカーネルの上でも実行する
 
 カーネル設定の断片の項目がすべて有効になっているかも、ビルド後に確かめます。
