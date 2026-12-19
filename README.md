@@ -35,9 +35,12 @@ Tamagakiは、IoTデバイスを守るための軽量Linux組み込みセキュ�
 
 > 🚧 Work in progress
 
+0.1.0: `tamagakid` loads an XDP filter that passes or drops packets by source IP address (IPv4/IPv6, allowlist or denylist).
+
 ## Documentation
 
 - [Design](docs/design.md)
+- [tamagakid (XDP source IP filter)](docs/tamagakid.md)
 
 ## License
 

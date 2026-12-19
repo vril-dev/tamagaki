@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: build and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and unit tests
+        run: make test
+
+      - name: BPF tests in the kernel (committed objects)
+        run: make test-bpf
+
+      - name: Static builds
+        run: |
+          make build arm64
+          file bin/tamagakid bin/tamagakid-arm64
+          file bin/tamagakid bin/tamagakid-arm64 | grep -c 'statically linked' | grep -qx 2
+          ./bin/tamagakid -check -config configs/tamagakid.conf.example
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+
+      - name: Regenerate BPF objects from source
+        run: |
+          make generate
+          # The Go wrappers must match the committed ones. The objects may
+          # differ byte for byte between clang versions, so they are tested
+          # again instead of compared.
+          git diff --exit-code -- '*.go'
+
+      - name: BPF tests in the kernel (regenerated objects)
+        run: sudo -E env "PATH=$PATH" GOCACHE=/tmp/tamagaki-root-gocache go test -count=1 ./internal/xdpfilter/
